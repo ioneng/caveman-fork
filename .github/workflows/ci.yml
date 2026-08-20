@@ -1,6 +1,9 @@
 name: CI
 
 on:
+  push:
+    branches:
+      - fix/issue-859-native-proxy-restart
   pull_request:
 
 permissions:
