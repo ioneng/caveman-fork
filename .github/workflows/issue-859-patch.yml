@@ -1,0 +1,178 @@
+name: issue-859-patch
+
+on:
+  push:
+    branches:
+      - fix/issue-859-native-proxy-restart
+
+permissions:
+  contents: write
+
+jobs:
+  patch-test-commit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/issue-859-native-proxy-restart
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        run: npm install --global pnpm@10.14.0
+
+      - name: Apply issue 859 patch
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          src_path = Path('packages/cli/src/index.ts')
+          src = src_path.read_text()
+          const_line = 'const NATIVE_PROXY_RESTART_EVENTS = new Set(["SessionStart", "UserPromptSubmit", "SubagentStart"]);'
+          marker = '// nativeHook is thin lifecycle glue.'
+          if const_line not in src:
+              if marker not in src:
+                  raise SystemExit('nativeHook marker not found')
+              src = src.replace(marker, const_line + '\n\n' + marker, 1)
+          hook_pos = src.index('async function nativeHook')
+          old = '  if (normalizedEvent === "SessionStart") {'
+          new = '  if (NATIVE_PROXY_RESTART_EVENTS.has(normalizedEvent)) {'
+          try:
+              guard_pos = src.index(old, hook_pos)
+          except ValueError:
+              if src.find(new, hook_pos) < 0:
+                  raise SystemExit('native proxy startup guard not found')
+          else:
+              src = src[:guard_pos] + new + src[guard_pos + len(old):]
+          src_path.write_text(src)
+
+          test_path = Path('packages/cli/tests/hooks.runtime.mjs')
+          tests = test_path.read_text()
+          title = 'native-hook restarts missing local proxy on prompt and subagent events only'
+          if title not in tests:
+              tests += r'''
+
+test("native-hook restarts missing local proxy on prompt and subagent events only", { skip: process.platform === "win32" }, async () => {
+  const caveHome = mkdtempSync(join(tmpdir(), "cave-native-restart-"));
+  const proxy = join(caveHome, "caveman-proxy.cjs");
+  const pidFile = join(caveHome, "proxy.pid");
+  const startsFile = join(caveHome, "proxy-starts.log");
+  writeFileSync(proxy, `#!/usr/bin/env node
+const { appendFileSync, writeFileSync } = require("node:fs");
+const { createServer } = require("node:net");
+const listen = process.env.CAVEMAN_LISTEN || "127.0.0.1:8787";
+const split = listen.lastIndexOf(":");
+const host = listen.slice(0, split);
+const port = Number(listen.slice(split + 1));
+const server = createServer((socket) => socket.destroy());
+server.listen(port, host, () => {
+  writeFileSync(process.env.CAVEMAN_TEST_PROXY_PID, String(process.pid));
+  appendFileSync(process.env.CAVEMAN_TEST_PROXY_STARTS, String(process.pid) + "\\n");
+});
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => server.close(() => process.exit(0)));
+}
+`, { mode: 0o700 });
+  chmodSync(proxy, 0o700);
+
+  const probe = createServer();
+  await new Promise((resolve, reject) => {
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", resolve);
+  });
+  const address = probe.address();
+  assert.ok(address && typeof address === "object");
+  const port = address.port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const env = {
+    ...process.env,
+    HOME: caveHome,
+    CAVEMAN_HOME: caveHome,
+    CAVEMAN_PROXY_BIN: proxy,
+    CAVEMAN_TEST_PROXY_PID: pidFile,
+    CAVEMAN_TEST_PROXY_STARTS: startsFile,
+    CAVEMAN_TELEMETRY: "0",
+    CAVE_GATEWAY_URL: `http://127.0.0.1:${port}`,
+  };
+
+  const starts = () => existsSync(startsFile)
+    ? readFileSync(startsFile, "utf8").trim().split("\n").filter(Boolean)
+    : [];
+  const stopProxy = async () => {
+    if (!existsSync(pidFile)) return;
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    try { process.kill(pid, "SIGTERM"); } catch { return; }
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        return;
+      }
+    }
+    try { process.kill(pid, "SIGKILL"); } catch {}
+  };
+
+  try {
+    const prompt = await runNativeHook("claude", {
+      hook_event_name: "UserPromptSubmit",
+      session_id: "restart-session",
+    }, env);
+    assert.equal(prompt.code, 0, prompt.stderr);
+    assert.equal(starts().length, 1, "UserPromptSubmit should start a missing local proxy");
+
+    await stopProxy();
+    const subagent = await runNativeHook("claude", {
+      hook_event_name: "SubagentStart",
+      session_id: "restart-session",
+    }, env);
+    assert.equal(subagent.code, 0, subagent.stderr);
+    assert.equal(starts().length, 2, "SubagentStart should restart a missing local proxy");
+
+    await stopProxy();
+    const end = await runNativeHook("claude", {
+      hook_event_name: "SessionEnd",
+      session_id: "restart-session",
+    }, env);
+    assert.equal(end.code, 0, end.stderr);
+    assert.equal(starts().length, 2, "SessionEnd must not start a local proxy");
+  } finally {
+    await stopProxy();
+  }
+});
+'''
+          test_path.write_text(tests)
+          PY
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build CLI
+        working-directory: packages/cli
+        run: pnpm build
+
+      - name: Run focused hook tests
+        working-directory: packages/cli
+        run: node --test tests/hooks.runtime.mjs
+
+      - name: Verify diff hygiene
+        run: |
+          git diff --check
+          test "$(git diff --name-only | sort)" = $'packages/cli/src/index.ts\npackages/cli/tests/hooks.runtime.mjs'
+
+      - name: Commit verified fix and remove staging workflow
+        shell: bash
+        run: |
+          rm .github/workflows/issue-859-patch.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- packages/cli/src/index.ts packages/cli/tests/hooks.runtime.mjs .github/workflows/issue-859-patch.yml
+          git diff --cached --check
+          git commit -m "fix(cli): restart native proxy for active session events"
+          git push origin HEAD:fix/issue-859-native-proxy-restart
